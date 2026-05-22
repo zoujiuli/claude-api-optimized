@@ -15,7 +15,7 @@ const client = new Anthropic({
 
 // ═══════════════════════════════════════════
 // 2. 冻结系统提示词 — Prompt Caching 关键
-//    不要在 system 里插时间戳/UUID/用户名
+//    system 中不要放时间戳/UUID/用户名
 //    动态上下文放到 messages 后面
 // ═══════════════════════════════════════════
 const SYSTEM_PROMPT = [
@@ -45,6 +45,19 @@ const TOOLS = [
       required: ["capacity_kw", "peak_sun_hours"],
     },
   },
+  {
+    name: "calculate_energy_storage",
+    description: "计算储能系统配置：输入日用电量(kWh)、备电时长(h)、放电深度",
+    input_schema: {
+      type: "object",
+      properties: {
+        daily_consumption_kwh: { type: "number", description: "日用电量 (kWh)" },
+        backup_hours: { type: "number", description: "备电时长 (h)" },
+        dod: { type: "number", description: "放电深度 (0-1)", default: 0.9 },
+      },
+      required: ["daily_consumption_kwh", "backup_hours"],
+    },
+  },
 ];
 
 // ═══════════════════════════════════════════
@@ -63,7 +76,7 @@ class OptimizedConversation {
       content: `[当前日期: ${now}]\n\n${userInput}`,
     });
 
-    // 流式请求 — 防 HTTP 超时, 大 max_tokens 必须
+    // 流式请求 — 防 HTTP 超时，大 max_tokens 必须
     const stream = client.messages.stream({
       model: "claude-opus-4-7",
       max_tokens: 64000,
@@ -72,7 +85,6 @@ class OptimizedConversation {
       thinking: { type: "adaptive", display: "summarized" },
       output_config: { effort: "high" },
       messages: this.messages,
-      // 自动缓存最后一个 cacheable block
       ...(this.messages.length <= 2 ? { cache_control: { type: "ephemeral" } } : {}),
     });
 
@@ -85,7 +97,7 @@ class OptimizedConversation {
 
     const message = await stream.finalMessage();
 
-    // 保留完整 content (含 compaction blocks)
+    // 保留完整 content（含 compaction blocks）
     this.messages.push({ role: "assistant", content: message.content });
 
     // 检查 stop_reason
@@ -109,20 +121,32 @@ class OptimizedConversation {
   }
 
   async executeTool(name, input) {
-    if (name === "calculate_pv_generation") {
-      const annual = input.capacity_kw * input.peak_sun_hours * (input.efficiency || 0.82) * 365;
-      return JSON.stringify({
-        annual_generation_kwh: Math.round(annual),
-        monthly_avg_kwh: Math.round(annual / 12),
-        daily_avg_kwh: Math.round(annual / 365),
-      });
+    switch (name) {
+      case "calculate_pv_generation": {
+        const annual = input.capacity_kw * input.peak_sun_hours * (input.efficiency || 0.82) * 365;
+        return JSON.stringify({
+          annual_generation_kwh: Math.round(annual),
+          monthly_avg_kwh: Math.round(annual / 12),
+          daily_avg_kwh: Math.round(annual / 365),
+        });
+      }
+      case "calculate_energy_storage": {
+        const dod = input.dod || 0.9;
+        const capacity = (input.daily_consumption_kwh * input.backup_hours) / (24 * dod);
+        return JSON.stringify({
+          recommended_capacity_kwh: Math.round(capacity * 100) / 100,
+          usable_capacity_kwh: Math.round(capacity * dod * 100) / 100,
+          backup_hours: input.backup_hours,
+        });
+      }
+      default:
+        return JSON.stringify({ error: `Unknown tool: ${name}` });
     }
-    return JSON.stringify({ error: `Unknown tool: ${name}` });
   }
 }
 
 // ═══════════════════════════════════════════
-// 5. 缓存预热 — max_tokens=0, 只写缓存不生成文本
+// 5. 缓存预热 — max_tokens=0，只写缓存不生成文本
 // ═══════════════════════════════════════════
 async function prewarmCache() {
   const response = await client.messages.create({
@@ -138,7 +162,7 @@ async function prewarmCache() {
 }
 
 // ═══════════════════════════════════════════
-// 6. 结构化输出 — Pydantic/Zod 模式
+// 6. 结构化输出
 // ═══════════════════════════════════════════
 async function structuredExtract(text) {
   const response = await client.messages.create({
@@ -191,7 +215,7 @@ async function longConversation(messages) {
       },
     });
 
-    // 关键: 保留完整 response.content, 不能只保留 text
+    // 关键: 保留完整 response.content，不能只保留 text
     betaMessages.push({ role: "assistant", content: response.content });
 
     return response.content
